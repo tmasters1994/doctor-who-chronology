@@ -2,11 +2,8 @@
 
 const CSV_URL = 'https://docs.google.com/spreadsheets/d/e/2PACX-1vRHeYBfAFZj_bhEH4ncnGPwccoF8JaAxsRYzuaeJguThQXLWldk87ewRZhrwm5eH5yZs_iKCdBx3pEf/pub?output=csv';
 const CACHE_KEY = 'dw-chronology-csv-v5';
-// Set this to the published CSV URL for the RANGE COLOURS tab. See README.md.
-const RANGE_COLOURS_CSV_URL = 'https://docs.google.com/spreadsheets/d/e/2PACX-1vRHeYBfAFZj_bhEH4ncnGPwccoF8JaAxsRYzuaeJguThQXLWldk87ewRZhrwm5eH5yZs_iKCdBx3pEf/pub?gid=92377743&single=true&output=csv';
 const $ = (id) => document.getElementById(id);
-const savedViewMode = localStorage.getItem('dw-chronology-view-mode') || (localStorage.getItem('dw-chronology-compact-view') === 'true' ? 'compact' : 'standard');
-const state = { rows: [], headers: [], selected: null, loading: false, rangeColours: new Map(), viewMode: ['standard', 'compact', 'covers'].includes(savedViewMode) ? savedViewMode : 'standard' };
+const state = { rows: [], headers: [], selected: null, loading: false, compactView: localStorage.getItem('dw-chronology-compact-view') === 'true' };
 
 function normalizeHeader(value) { return String(value ?? '').replace(/^\uFEFF/, '').trim().toUpperCase(); }
 function field(row, name) {
@@ -38,16 +35,14 @@ function parseCSV(text) {
 }
 function isExcluded(row) {
   const id = field(row, 'ID').toUpperCase();
-  // Keep TBD and other placeholder IDs excluded. En-dash IDs are visible but styled as unresolved.
-  return id.includes('TBD') || id.includes('—') || id === '-';
+  // Keep unresolved IDs in the Sheet, but don't import them into the visible app catalogue.
+  return id.includes('TBD') || id.includes('–') || id.includes('—') || id === '-';
 }
 // Supports both the original flat sheet and the new editing layout, where GROUP
 // and ERA are dedicated heading rows and subsequent catalogue records leave them blank.
 function normalizeCatalogueRows(records) {
   let currentGroup = '';
   let currentEra = '';
-  let groupSection = 0;
-  let eraSection = 0;
   const output = [];
   for (const source of records) {
     const row = { ...source };
@@ -56,44 +51,32 @@ function normalizeCatalogueRows(records) {
     const id = field(row, 'ID');
     const title = field(row, 'TITLE');
 
-    // Dedicated GROUP heading rows always begin a new section, even when the
-    // same group name appeared earlier in the sheet.
+    // A heading row has a group or era value but no catalogue ID or title.
     if (!id && !title && group) {
-      currentGroup = group;
-      currentEra = '';
-      groupSection++;
-      eraSection++;
+      // A GROUP heading only starts a new group when its name actually changes.
+      // Repeated headings with the same name are treated as redundant and do not
+      // reset the active ERA or create another group section in the app.
+      if (group !== currentGroup) {
+        currentGroup = group;
+        currentEra = '';
+      }
       continue;
     }
     if (!id && !title && era) {
       currentEra = era;
-      eraSection++;
       continue;
     }
     // Ignore fully empty/non-catalogue rows.
     if (!id && !title) continue;
 
-    // Also support flat sheets: a changed GROUP or ERA value starts a new
-    // consecutive section. Repeated names later in the sheet remain distinct.
-    if (group && group !== currentGroup) {
-      currentGroup = group;
-      currentEra = '';
-      groupSection++;
-      eraSection++;
-    }
-    if (era && era !== currentEra) {
-      currentEra = era;
-      eraSection++;
-    }
-
+    // Flat-layout rows may still specify these values directly; update context
+    // from them, then fill only missing values on data rows.
+    if (group) currentGroup = group;
+    if (era) currentEra = era;
     const groupKey = Object.keys(row).find(k => normalizeHeader(k) === 'GROUP') || 'GROUP';
     const eraKey = Object.keys(row).find(k => normalizeHeader(k) === 'ERA') || 'ERA';
     if (!group) row[groupKey] = currentGroup;
     if (!era) row[eraKey] = currentEra;
-
-    // Internal section markers preserve the exact sequence of heading blocks.
-    row.__groupSection = groupSection;
-    row.__eraSection = eraSection;
     output.push(row);
   }
   return output;
@@ -101,66 +84,6 @@ function normalizeCatalogueRows(records) {
 function naturalCompare(a, b) { return String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: 'base' }); }
 function uniqueValues(rows, name) {
   return [...new Set(rows.map(r => field(r, name)).filter(Boolean))].sort(naturalCompare);
-}
-// Writer and publisher cells may contain several credits separated by semicolons.
-// Treat each trimmed credit as its own searchable term while preserving the
-// original combined value for display in the details pop-up.
-function splitCredits(value) {
-  return String(value ?? '').split(';').map(name => name.trim()).filter(Boolean);
-}
-// Accept common variants of the writer column heading so the separate writer
-// search still works if the sheet labels the field WRITERS, AUTHOR, etc.
-function writerCredits(row) {
-  const aliases = ['WRITER', 'WRITERS', 'AUTHOR', 'AUTHORS', 'SCRIPT WRITER', 'SCRIPTWRITER', 'WRITTEN BY'];
-  for (const name of aliases) {
-    const key = Object.keys(row).find(k => normalizeHeader(k) === name);
-    if (key && String(row[key] ?? '').trim()) return splitCredits(row[key]);
-  }
-  return [];
-}
-
-// Editable range-to-colour associations are loaded from a second published CSV tab.
-function normalizeHexColour(value) {
-  let hex = String(value ?? '').trim();
-  if (!hex) return '';
-  if (!hex.startsWith('#')) hex = `#${hex}`;
-  if (/^#[0-9a-f]{3}$/i.test(hex)) hex = '#' + [...hex.slice(1)].map(ch => ch + ch).join('');
-  return /^#[0-9a-f]{6}$/i.test(hex) ? hex.toUpperCase() : '';
-}
-function darkenHexColour(hex, factor = 0.34) {
-  const normalized = normalizeHexColour(hex);
-  if (!normalized) return '';
-  const channels = [1, 3, 5].map(i => Math.round(parseInt(normalized.slice(i, i + 2), 16) * factor));
-  return '#' + channels.map(value => value.toString(16).padStart(2, '0')).join('');
-}
-function normalizeRangeName(value) {
-  return String(value ?? '').normalize('NFKC').replace(/\\s+/g, ' ').trim().toLocaleLowerCase();
-}
-function rangeColour(row) {
-  return state.rangeColours.get(normalizeRangeName(field(row, 'RANGE'))) || '';
-}
-function titleColourStyle(row) {
-  const colour = rangeColour(row);
-  return colour ? ` style="--range-colour:${colour}"` : '';
-}
-async function loadRangeColours() {
-  if (!RANGE_COLOURS_CSV_URL) return;
-  try {
-    const response = await fetch(`${RANGE_COLOURS_CSV_URL}${RANGE_COLOURS_CSV_URL.includes('?') ? '&' : '?'}_=${Date.now()}`, { cache: 'no-store' });
-    if (!response.ok) throw new Error(`Range colour sheet returned HTTP ${response.status}`);
-    const parsed = parseCSV(await response.text());
-    const next = new Map();
-    for (const row of parsed.records) {
-      const name = field(row, 'RANGE');
-      const colour = normalizeHexColour(field(row, 'COLOUR'));
-      if (name && colour) next.set(normalizeRangeName(name), colour);
-    }
-    state.rangeColours = next;
-    console.info(`Range colours loaded: ${next.size} valid mappings`, [...next.entries()]);
-    if (!next.size) console.warn('Range colour CSV loaded, but no valid RANGE/COLOUR mappings were found. Check the published tab headers and hex values.');
-  } catch (error) {
-    console.warn('Could not load range colour associations:', error);
-  }
 }
 function setOptions(select, values, defaultLabel) {
   const previous = select.value;
@@ -173,28 +96,17 @@ function populateFilters() {
   setOptions($('rangeFilter'), uniqueValues(state.rows, 'RANGE'), 'All ranges');
   setOptions($('doctorFilter'), uniqueValues(state.rows, 'DOCTOR'), 'All Doctors');
   setOptions($('libraryFilter'), uniqueValues(state.rows, 'LIBRARY'), 'All items');
-  const writers = [...new Set(state.rows.flatMap(row => writerCredits(row)))].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
-  setOptions($('writerFilter'), writers, 'All writers');
 }
 function filteredRows() {
   const q = $('searchInput').value.trim().toLocaleLowerCase();
-  const writerQuery = $('writerFilter').value.trim().toLocaleLowerCase();
   return state.rows.filter(row => {
     if ($('groupFilter').value && field(row, 'GROUP') !== $('groupFilter').value) return false;
     if ($('eraFilter').value && field(row, 'ERA') !== $('eraFilter').value) return false;
     if ($('rangeFilter').value && field(row, 'RANGE') !== $('rangeFilter').value) return false;
     if ($('doctorFilter').value && field(row, 'DOCTOR') !== $('doctorFilter').value) return false;
     if ($('libraryFilter').value && field(row, 'LIBRARY') !== $('libraryFilter').value) return false;
-    if (writerQuery && !writerCredits(row).some(name => name.toLocaleLowerCase() === writerQuery)) return false;
     if (q) {
-      const haystack = [
-        field(row, 'ID'), field(row, 'TITLE'), field(row, 'GROUP'), field(row, 'ERA'),
-        field(row, 'RANGE'), field(row, 'RELEASE'), field(row, 'LIBRARY'),
-        field(row, 'RELEASE DATE'), field(row, 'DOCTOR'),
-        ...writerCredits(row),
-        ...splitCredits(field(row, 'PUBLISHER')),
-        field(row, 'SYNOPSIS')
-      ].join(' ').toLocaleLowerCase();
+      const haystack = [field(row, 'ID'), field(row, 'TITLE'), field(row, 'GROUP'), field(row, 'ERA'), field(row, 'RANGE'), field(row, 'RELEASE'), field(row, 'LIBRARY'), field(row, 'RELEASE DATE'), field(row, 'DOCTOR'), field(row, 'SYNOPSIS')].join(' ').toLocaleLowerCase();
       if (!haystack.includes(q)) return false;
     }
     return true;
@@ -207,28 +119,16 @@ function renderCatalogue() {
     $('catalogue').innerHTML = '<div class="empty-state">No catalogue entries match those filters.</div>';
     return;
   }
-  // Build consecutive Group > Era sections in source-sheet order.
-  // Do not use a global Map keyed by the displayed names: a group or era name
-  // may legitimately appear again later and must remain a separate section.
+  // Preserve the archive's Group > Era hierarchy while sorting each section by ID.
   const groups = [];
-  let currentGroup = null;
-  let currentEra = null;
+  const groupMap = new Map();
   for (const row of rows) {
     const groupName = field(row, 'GROUP') || 'Uncategorised';
+    if (!groupMap.has(groupName)) { const g = { name: groupName, eras: [], eraMap: new Map() }; groupMap.set(groupName, g); groups.push(g); }
+    const g = groupMap.get(groupName);
     const eraName = field(row, 'ERA') || 'Unspecified era';
-    const groupKey = row.__groupSection ?? groupName;
-    const eraKey = row.__eraSection ?? eraName;
-
-    if (!currentGroup || currentGroup.key !== groupKey) {
-      currentGroup = { key: groupKey, name: groupName, eras: [] };
-      groups.push(currentGroup);
-      currentEra = null;
-    }
-    if (!currentEra || currentEra.key !== eraKey) {
-      currentEra = { key: eraKey, name: eraName, rows: [] };
-      currentGroup.eras.push(currentEra);
-    }
-    currentEra.rows.push(row);
+    if (!g.eraMap.has(eraName)) { const e = { name: eraName, rows: [] }; g.eraMap.set(eraName, e); g.eras.push(e); }
+    g.eraMap.get(eraName).rows.push(row);
   }
   $('catalogue').innerHTML = groups.map(group => `
     <section class="group-section">
@@ -236,28 +136,20 @@ function renderCatalogue() {
       ${group.eras.map(era => `
         <div class="era-block">
           <div class="era-heading"><span>${escapeHtml(era.name)}</span><span class="era-count">${era.rows.length} item${era.rows.length === 1 ? '' : 's'}</span></div>
-          <div class="table-wrap"><table class="catalogue-table${state.viewMode !== 'standard' ? ' compact-table' : ''}">
-            ${state.viewMode === 'compact'
+          <div class="table-wrap"><table class="catalogue-table${state.compactView ? ' compact-table' : ''}">
+            ${state.compactView
               ? '<colgroup><col style="width:18%"><col style="width:82%"></colgroup>'
-              : state.viewMode === 'covers'
-                ? '<colgroup><col style="width:76px"><col style="width:auto"></colgroup>'
-                : '<colgroup><col style="width:8%"><col style="width:25%"><col style="width:16%"><col style="width:15%"><col style="width:16%"><col style="width:20%"></colgroup>'}
-            <thead><tr>${state.viewMode === 'compact'
+              : '<colgroup><col style="width:8%"><col style="width:25%"><col style="width:16%"><col style="width:15%"><col style="width:16%"><col style="width:20%"></colgroup>'}
+            <thead><tr>${state.compactView
               ? '<th scope="col">ID</th><th scope="col">Title</th>'
-              : state.viewMode === 'covers'
-                ? '<th scope="col">Cover</th><th scope="col">Title</th>'
-                : '<th scope="col">ID</th><th scope="col">Title</th><th scope="col">Range</th><th scope="col">Release</th><th scope="col">Library</th><th scope="col">Release date</th>'}</tr></thead>
-            <tbody>${era.rows.map(row => `<tr class="${field(row, 'ID').includes('–') && !normalizeRangeName(field(row, 'RANGE')).includes('occurs here') ? 'unresolved-id' : ''}">
-              ${state.viewMode === 'covers'
-                ? `<td class="cover-thumb-cell"><button type="button" class="cover-thumb-button" data-record-id="${escapeHtml(field(row, 'ID'))}" aria-label="Open details for ${escapeHtml(field(row, 'TITLE') || 'this item')}">${(safeImageUrl(field(row, 'COVER ART')) || safeImageUrl(field(row, 'COVERART')) || safeImageUrl(field(row, 'COVER'))) ? `<img class="cover-thumb" src="${escapeHtml(safeImageUrl(field(row, 'COVER ART')) || safeImageUrl(field(row, 'COVERART')) || safeImageUrl(field(row, 'COVER')))}" alt="" loading="lazy">` : '<span class="cover-thumb-placeholder" aria-hidden="true"><span>NO<br>COVER</span></span>'}</button></td>`
-                : state.viewMode === 'compact'
-                  ? `<td class="id-cell">${escapeHtml(field(row, 'ID') || '—')}</td>`
-                  : `<td class="id-cell">${escapeHtml(field(row, 'ID') || '—')}</td>`}
-              <td><button type="button" class="title-button"${titleColourStyle(row)} data-record-id="${escapeHtml(field(row, 'ID'))}">${formatTitle(field(row, 'TITLE') || 'Untitled')}</button></td>
-              ${state.viewMode === 'standard' ? `<td>${field(row, 'RANGE') ? `<span class="tag"${rangeColour(row) ? ` style="--range-colour:${rangeColour(row)};--range-bg:${darkenHexColour(rangeColour(row))}"` : ''}>${escapeHtml(field(row, 'RANGE'))}</span>` : '—'}</td>` : ''}
-              ${state.viewMode === 'standard' ? `<td>${escapeHtml(field(row, 'RELEASE') || '—')}</td>
+              : '<th scope="col">ID</th><th scope="col">Title</th><th scope="col">Range</th><th scope="col">Release</th><th scope="col">Library</th><th scope="col">Release date</th>'}</tr></thead>
+            <tbody>${era.rows.map(row => `<tr>
+              <td class="id-cell">${escapeHtml(field(row, 'ID') || '—')}</td>
+              <td><button type="button" class="title-button" data-record-id="${escapeHtml(field(row, 'ID'))}">${formatTitle(field(row, 'TITLE') || 'Untitled')}</button></td>
+              ${state.compactView ? '' : `<td>${field(row, 'RANGE') ? `<span class="tag">${escapeHtml(field(row, 'RANGE'))}</span>` : '—'}</td>
+              <td>${escapeHtml(field(row, 'RELEASE') || '—')}</td>
               <td>${escapeHtml(field(row, 'LIBRARY') || '—')}</td>
-              <td>${escapeHtml(field(row, 'RELEASE DATE') || '—')}</td>` : ''}
+              <td>${escapeHtml(field(row, 'RELEASE DATE') || '—')}</td>`}
             </tr>`).join('')}</tbody>
           </table></div>
         </div>`).join('')}
@@ -284,11 +176,9 @@ function safeImageUrl(raw) {
 }
 function resetDetailPalette() {
   const panel = $('detailPanel');
-  panel.style.setProperty('--detail-bg', '#12213d');
-  panel.style.setProperty('--detail-surface', '#172846');
-  panel.style.setProperty('--detail-border', '#2a3b59');
-  panel.style.setProperty('--detail-quote', 'hsl(215 28% 75%)');
-  panel.style.setProperty('--detail-title', 'hsl(215 28% 82%)');
+  panel.style.setProperty('--detail-bg', '#000000');
+  panel.style.setProperty('--detail-surface', '#101010');
+  panel.style.setProperty('--detail-border', '#292929');
 }
 function rgbToHsl(r, g, b) {
   r /= 255; g /= 255; b /= 255;
@@ -330,21 +220,17 @@ function applyCoverPalette(image) {
       }
     }
     const dominant = hueBins.reduce((best, bin) => bin.count > best.count ? bin : best, { count: 0, h: 0, s: 0 });
-    let hue = dominant.count ? dominant.h / dominant.count : 215;
-    // Keep a hint of the artwork's hue, but deliberately keep the modal dark and readable.
-    let saturation = dominant.count ? Math.max(22, Math.min(48, dominant.s / dominant.count * 0.8)) : 28;
-    if (dominant.count < 8 && greyCount > size * size * 0.65) { hue = 215; saturation = 28; }
+    // If there is not enough colour information, keep the black fallback.
+    if (dominant.count < 8) return;
+    const hue = dominant.h / dominant.count;
+    // Retain a restrained hint of the artwork hue while preserving readability.
+    const saturation = Math.max(22, Math.min(48, dominant.s / dominant.count * 0.8));
     const panel = $('detailPanel');
     panel.style.setProperty('--detail-bg', `hsl(${Math.round(hue)} ${Math.round(saturation)}% 9%)`);
     panel.style.setProperty('--detail-surface', `hsl(${Math.round(hue)} ${Math.round(saturation)}% 13%)`);
     panel.style.setProperty('--detail-border', `hsl(${Math.round(hue)} ${Math.round(Math.min(42, saturation + 4))}% 25%)`);
-    // Match the quote to the cover-derived popup palette, but lift its lightness
-    // substantially so it remains readable against the dark background.
-    panel.style.setProperty('--detail-quote', `hsl(${Math.round(hue)} ${Math.round(saturation)}% 74%)`);
-    // Use the same cover-derived hue for the hero title, lifted further for legibility.
-    panel.style.setProperty('--detail-title', `hsl(${Math.round(hue)} ${Math.round(saturation)}% 82%)`);
   } catch (_) {
-    // Canvas sampling can be blocked by cross-origin image hosts. Keep the default navy palette.
+    // Canvas sampling can be blocked by cross-origin image hosts. Keep the default black palette.
   }
 }
 function sampleCoverPalette(url) {
@@ -354,87 +240,29 @@ function sampleCoverPalette(url) {
   const sampler = new Image();
   sampler.crossOrigin = 'anonymous';
   sampler.onload = () => applyCoverPalette(sampler);
-  sampler.onerror = () => {}; // Graceful fallback: the modal remains navy.
+  sampler.onerror = () => {}; // Graceful fallback: the modal remains black.
   sampler.src = url;
 }
 function showDetail(row) {
   state.selected = row;
   resetDetailPalette();
-  const details = ['DOCTOR', 'ID', 'GROUP', 'ERA', 'RANGE', 'RELEASE', 'RELEASE DATE', 'WRITER', 'PUBLISHER', 'COLLECTION', 'LIBRARY'];
+  const details = ['DOCTOR', 'ID', 'GROUP', 'ERA', 'RANGE', 'RELEASE', 'RELEASE DATE', 'LIBRARY'];
   const cover = safeImageUrl(field(row, 'COVER ART')) || safeImageUrl(field(row, 'COVERART')) || safeImageUrl(field(row, 'COVER'));
-  // BACKGROUND ART is an optional, separate hero image. Fall back to COVER ART
-  // when it is blank so existing spreadsheet rows continue to work unchanged.
-  const backgroundArt = safeImageUrl(field(row, 'BACKGROUND ART')) || cover;
-  const meta = details.map(name => {
-    const value = field(row, name);
-    const label = name === 'RELEASE DATE' ? 'Release date' : name[0] + name.slice(1).toLowerCase();
-    if (name === 'COLLECTION') {
-      const collections = splitCredits(value);
-      return `<div class="meta-item"><dt>Collection</dt><dd>${collections.length ? collections.map(item => `<span class="tag collection-tag">${escapeHtml(item)}</span>`).join(' ') : '—'}</dd></div>`;
-    }
-    if (name === 'LIBRARY') {
-      const status = value.toLocaleLowerCase();
-      const statusClass = status === 'yes' ? 'library-status-yes' : status === 'no' ? 'library-status-no' : status === 'cd only' ? 'library-status-cd' : '';
-      return `<div class="meta-item"><dt>${label}</dt><dd>${value ? `<span class="library-status ${statusClass}">${escapeHtml(value)}</span>` : '—'}</dd></div>`;
-    }
-    if (name === 'RANGE' && value) {
-      const colour = rangeColour(row);
-      const pillStyle = colour ? ` style="--range-colour:${colour};--range-bg:${darkenHexColour(colour)}"` : '';
-      return `<div class="meta-item"><dt>${escapeHtml(label)}</dt><dd><span class="tag"${pillStyle}>${escapeHtml(value)}</span></dd></div>`;
-    }
-    return `<div class="meta-item"><dt>${escapeHtml(label)}</dt><dd>${escapeHtml(value || '—')}</dd></div>`;
-  }).join('');
+  const meta = details.map(name => `<div class="meta-item"><dt>${escapeHtml(name === 'RELEASE DATE' ? 'Release date' : name[0] + name.slice(1).toLowerCase())}</dt><dd>${escapeHtml(field(row, name) || '—')}</dd></div>`).join('');
   const synopsis = field(row, 'SYNOPSIS');
   const synopsisContent = synopsis ? escapeHtml(synopsis).replace(/\r?\n/g, '<br>') : '<span class="synopsis-empty">No synopsis supplied yet. Add text to the <strong>SYNOPSIS</strong> column in your Google Sheet.</span>';
   $('detailPanel').innerHTML = `
-    ${backgroundArt ? `<section class="detail-hero" aria-labelledby="detailTitle">
-      <img class="detail-hero-image" src="${escapeHtml(backgroundArt)}" alt="Background artwork for ${escapeHtml(field(row, 'TITLE') || 'this item')}" loading="eager">
-      <div class="detail-hero-shade" aria-hidden="true"></div>
-      <div class="detail-top"><p class="detail-kicker">${escapeHtml(field(row, 'DOCTOR') || 'Doctor Who')} · Catalogue entry</p><button id="closeDetail" class="button button-secondary" type="button" aria-label="Close details">✕</button></div>
-      <header class="detail-heading"${titleColourStyle(row)}>
-        ${cover ? `<button type="button" class="detail-cover-thumb" id="openCoverLightbox" aria-label="View full-size cover art"><img src="${escapeHtml(cover)}" alt="" loading="eager"></button>` : ''}
-        <h2 id="detailTitle" class="detail-title">${formatTitle(field(row, 'TITLE') || 'Untitled')}</h2>
-      </header>
-    </section>` : `<header class="detail-no-cover-header">
-      <div><p class="detail-kicker">${escapeHtml(field(row, 'DOCTOR') || 'Doctor Who')} · Catalogue entry</p>
-      <h2 id="detailTitle" class="detail-title">${formatTitle(field(row, 'TITLE') || 'Untitled')}</h2></div>
-      <button id="closeDetail" class="button button-secondary" type="button" aria-label="Close details">✕</button>
-    </header>`}
-    ${cover ? `<div class="cover-lightbox" id="coverLightbox" role="dialog" aria-modal="true" aria-label="Full-size cover art" hidden><button type="button" class="cover-lightbox-close" id="closeCoverLightbox" aria-label="Close full-size cover art">✕</button><img src="${escapeHtml(cover)}" alt="Full-size cover art for ${escapeHtml(field(row, 'TITLE') || 'this item')}"></div>` : ''}
-    <div class="detail-content">
-      ${field(row, 'QUOTE') ? `<blockquote class="story-quote">${escapeHtml(field(row, 'QUOTE')).replace(/\\r?\\n/g, '<br>')}</blockquote>` : ''}
-      <section class="synopsis-section" aria-labelledby="synopsisHeading"><h3 id="synopsisHeading">Synopsis</h3><p class="synopsis-text">${synopsisContent}</p></section>
-      <div class="detail-divider" role="separator" aria-hidden="true"></div>
-      <section class="story-details" aria-labelledby="storyDetailsHeading"><h3 id="storyDetailsHeading">Story details</h3><dl class="detail-meta">${meta}</dl></section>
-    </div>`;
+    <div class="detail-top"><p class="detail-kicker">Doctor Who · Catalogue entry</p><button id="closeDetail" class="button button-secondary" type="button" aria-label="Close details">Close details ✕</button></div>
+    <figure class="cover-art detail-cover">${cover ? `<img src="${escapeHtml(cover)}" alt="Cover art for ${escapeHtml(field(row, 'TITLE') || 'this item')}" loading="eager"><figcaption>Cover art</figcaption>` : `<div class="cover-placeholder">No cover art supplied yet.<br><span>Add a direct image URL in the <strong>COVER ART</strong> column.</span></div>`}</figure>
+    <header class="detail-heading"><h2 id="detailTitle" class="detail-title">${formatTitle(field(row, 'TITLE') || 'Untitled')}</h2></header>
+    <section class="synopsis-section" aria-labelledby="synopsisHeading"><h3 id="synopsisHeading">Synopsis</h3><p class="synopsis-text">${synopsisContent}</p></section>
+    <div class="detail-divider" role="separator" aria-hidden="true"></div>
+    <section class="story-details" aria-labelledby="storyDetailsHeading"><h3 id="storyDetailsHeading">Story details</h3><dl class="detail-meta">${meta}</dl></section>`;
   if (!$('detailPanel').open) $('detailPanel').showModal();
   $('closeDetail').addEventListener('click', () => $('detailPanel').close());
-
-  const heroImage = $('detailPanel').querySelector('.detail-hero-image');
-  if (heroImage) heroImage.addEventListener('error', () => {
-    heroImage.remove();
-    const placeholder = document.createElement('div');
-    placeholder.className = 'detail-hero-placeholder detail-error';
-    placeholder.textContent = 'Background art could not be loaded. Check that the URL points directly to a publicly accessible image.';
-    $('detailPanel').querySelector('.detail-hero').prepend(placeholder);
-  }, { once: true });
-
-  const lightbox = $('coverLightbox');
-  const openLightbox = $('openCoverLightbox');
-  const closeLightbox = $('closeCoverLightbox');
-  if (lightbox && openLightbox && closeLightbox) {
-    const hideLightbox = () => { lightbox.hidden = true; openLightbox.focus(); };
-    openLightbox.addEventListener('click', () => { lightbox.hidden = false; closeLightbox.focus(); });
-    closeLightbox.addEventListener('click', hideLightbox);
-    lightbox.addEventListener('click', event => { if (event.target === lightbox) hideLightbox(); });
-    lightbox.querySelector('img').addEventListener('error', () => {
-      lightbox.querySelector('img').alt = 'The full-size cover art could not be loaded.';
-    }, { once: true });
-    lightbox.addEventListener('keydown', event => {
-      if (event.key === 'Escape') { event.stopPropagation(); hideLightbox(); }
-    });
-  }
-  sampleCoverPalette(backgroundArt);
+  const img = $('detailPanel').querySelector('img');
+  if (img) img.addEventListener('error', () => { const figure = img.closest('figure'); figure.innerHTML = '<div class="cover-placeholder detail-error">Cover art could not be loaded. Check that the URL points directly to a publicly accessible image.</div>'; }, { once: true });
+  sampleCoverPalette(cover);
 }
 async function loadCatalogue({ manual = false } = {}) {
   if (state.loading) return;
@@ -451,17 +279,10 @@ async function loadCatalogue({ manual = false } = {}) {
     if (!parsed.records.length || !parsed.headers.length) throw new Error('The CSV appears to be empty.');
     state.headers = parsed.headers;
     state.rows = normalizeCatalogueRows(parsed.records).filter(row => !isExcluded(row));
-    await loadRangeColours();
     localStorage.setItem(CACHE_KEY, text);
     populateFilters();
     renderCatalogue();
-    const hasWriterColumn = state.headers.some(h => ['WRITER', 'WRITERS', 'AUTHOR', 'AUTHORS', 'SCRIPT WRITER', 'SCRIPTWRITER', 'WRITTEN BY'].includes(normalizeHeader(h)));
-    const colourStatus = state.rangeColours.size
-      ? ` · ${state.rangeColours.size} range colours loaded`
-      : ' · no range colours loaded (check RANGE COLOURS tab publication)';
-    $('statusText').textContent = (hasWriterColumn
-      ? `Connected to Google Sheets · Updated ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
-      : 'Connected, but writer search has no data: add a WRITER column to the published sheet, then republish it.') + colourStatus;
+    $('statusText').textContent = `Connected to Google Sheets · Updated ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
     if ($('detailPanel').open && state.selected) {
       const selectedId = field(state.selected, 'ID');
       const refreshed = state.rows.find(r => field(r, 'ID') === selectedId);
@@ -473,7 +294,6 @@ async function loadCatalogue({ manual = false } = {}) {
       const parsed = parseCSV(cached);
       state.headers = parsed.headers;
       state.rows = normalizeCatalogueRows(parsed.records).filter(row => !isExcluded(row));
-      await loadRangeColours();
       populateFilters(); renderCatalogue();
       $('statusText').textContent = `Offline copy · Could not refresh from Google Sheets (${error.message})`;
     } else {
@@ -486,13 +306,11 @@ async function loadCatalogue({ manual = false } = {}) {
     $('refreshButton').innerHTML = '<span aria-hidden="true">↻</span> Refresh catalogue';
   }
 }
-['writerFilter', 'groupFilter', 'eraFilter', 'rangeFilter', 'doctorFilter', 'libraryFilter'].forEach(id => $(id).addEventListener('change', renderCatalogue));
-$('searchInput').addEventListener('input', renderCatalogue);
-$('viewModeSelect').value = state.viewMode;
-$('viewModeSelect').addEventListener('change', () => {
-  state.viewMode = $('viewModeSelect').value;
-  localStorage.setItem('dw-chronology-view-mode', state.viewMode);
-  localStorage.setItem('dw-chronology-compact-view', String(state.viewMode === 'compact'));
+['searchInput', 'groupFilter', 'eraFilter', 'rangeFilter', 'doctorFilter', 'libraryFilter'].forEach(id => $(id).addEventListener(id === 'searchInput' ? 'input' : 'change', renderCatalogue));
+$('compactViewToggle').checked = state.compactView;
+$('compactViewToggle').addEventListener('change', () => {
+  state.compactView = $('compactViewToggle').checked;
+  localStorage.setItem('dw-chronology-compact-view', String(state.compactView));
   renderCatalogue();
 });
 $('detailPanel').addEventListener('close', () => { state.selected = null; });

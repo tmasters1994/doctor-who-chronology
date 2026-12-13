@@ -3,11 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#060b18">
+  <meta name="theme-color" content="#0b1730">
   <meta name="description" content="A personal Doctor Who chronology archive.">
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="icon.svg" type="image/svg+xml">
-  <link rel="preload" href="fonts/inter-regular.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="styles.css">
   <title>Doctor Who Chronology</title>
 </head>
@@ -24,7 +23,6 @@
   <main>
     <section class="toolbar" aria-label="Catalogue controls">
       <label class="search-label"><span>Search archive</span><input id="searchInput" type="search" placeholder="Title, ID, Doctor, release…" autocomplete="off"></label>
-      <label class="writer-search-label"><span>Writer</span><select id="writerFilter"><option value="">All writers</option></select></label>
       <label><span>Group</span><select id="groupFilter"><option value="">All groups</option></select></label>
       <label><span>Era</span><select id="eraFilter"><option value="">All eras</option></select></label>
       <label><span>Range</span><select id="rangeFilter"><option value="">All ranges</option></select></label>
@@ -32,7 +30,7 @@
       <label><span>Library</span><select id="libraryFilter"><option value="">All items</option></select></label>
     </section>
 
-    <div class="status-line"><p id="statusText" role="status">Loading catalogue…</p><label class="view-mode-label" for="viewModeSelect"><span>View</span><select id="viewModeSelect"><option value="standard">Standard</option><option value="compact">Compact</option><option value="covers">Cover view</option></select></label><p id="countText"></p></div>
+    <div class="status-line"><p id="statusText" role="status">Loading catalogue…</p><label class="compact-toggle" for="compactViewToggle"><input id="compactViewToggle" type="checkbox"> <span>Compact view</span></label><p id="countText"></p></div>
     <section id="catalogue" class="catalogue" aria-label="Chronology catalogue"></section>
     <dialog id="detailPanel" class="detail-panel" aria-labelledby="detailTitle"></dialog>
   </main>
