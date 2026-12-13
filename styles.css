@@ -78,6 +78,10 @@ tbody tr:hover { background: rgba(215,169,107,.06); }
 .meta-item:nth-child(even) { border-radius: 0 7px 7px 0; }
 .meta-item dt { color: var(--muted); font-size: .7rem; text-transform: uppercase; letter-spacing: .09em; margin-bottom: 4px; }
 .meta-item dd { margin: 0; overflow-wrap: anywhere; }
+
+/* Wide background artwork used at the top of each details popup. */
+.detail-hero { width: 100%; max-height: 390px; aspect-ratio: 16 / 9; margin: 18px 0 0; overflow: hidden; border: 1px solid var(--detail-border); border-radius: 9px; background: var(--detail-surface); }
+.detail-hero-image { display: block; width: 100%; height: 100%; max-height: 390px; object-fit: cover; object-position: center; }
 .cover-art { margin: 22px auto 0; width: min(100%, 270px); }
 .cover-art img { display: block; width: 100%; max-height: 390px; object-fit: contain; object-position: top center; border: 1px solid var(--detail-border); border-radius: 8px; background: var(--detail-surface); }
 .cover-art figcaption { margin-top: 8px; color: var(--muted); font-size: .75rem; text-align: center; }
